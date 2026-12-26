@@ -61,29 +61,42 @@ bzero(int dev, int bno)
 
 // Blocks.
 
+// Where the next search for a free block starts.
+// Only a hint: the bitmap buffer's lock does the real protection.
+static uint nextblock;
+
 // Allocate a zeroed disk block.
 // returns 0 if out of disk space.
 static uint
 balloc(uint dev)
 {
-  int b, bi, m;
+  uint i, b, start;
+  int bi, m;
   struct buf *bp;
 
   bp = 0;
-  for(b = 0; b < sb.size; b += BPB){
-    bp = bread(dev, BBLOCK(b, sb));
-    for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
-      m = 1 << (bi % 8);
-      if((bp->data[bi/8] & m) == 0){  // Is block free?
-        bp->data[bi/8] |= m;  // Mark block in use.
-        log_write(bp);
+  start = nextblock;
+  for(i = 0; i < sb.size; i++){
+    b = (start + i) % sb.size;
+    bi = b % BPB;
+    // fetch a bitmap block on entering it (or on the first pass).
+    if(bp == 0 || bi == 0){
+      if(bp)
         brelse(bp);
-        bzero(dev, b + bi);
-        return b + bi;
-      }
+      bp = bread(dev, BBLOCK(b, sb));
     }
-    brelse(bp);
+    m = 1 << (bi % 8);
+    if((bp->data[bi/8] & m) == 0){  // Is block free?
+      bp->data[bi/8] |= m;  // Mark block in use.
+      log_write(bp);
+      brelse(bp);
+      bzero(dev, b);
+      nextblock = b + 1;
+      return b;
+    }
   }
+  if(bp)
+    brelse(bp);
   printf("balloc: out of blocks\n");
   return 0;
 }
@@ -405,9 +418,12 @@ ireclaim(int dev)
 static uint
 bmap(struct inode *ip, uint bn)
 {
-  uint addr, *a;
+  uint addr, *a,*b;
   struct buf *bp;
-
+  struct buf *l2;
+   if(bn >= MAXFILE){
+      panic("bmap: out of range");
+    }
   if(bn < NDIRECT){
     if((addr = ip->addrs[bn]) == 0){
       addr = balloc(ip->dev);
@@ -431,6 +447,10 @@ bmap(struct inode *ip, uint bn)
     a = (uint*)bp->data;
     if((addr = a[bn]) == 0){
       addr = balloc(ip->dev);
+      if(addr==0){
+        brelse(bp);
+        return 0 ;
+      }
       if(addr){
         a[bn] = addr;
         log_write(bp);
@@ -439,8 +459,45 @@ bmap(struct inode *ip, uint bn)
     brelse(bp);
     return addr;
   }
-
-  panic("bmap: out of range");
+  bn -= NINDIRECT;
+  int first = bn / NINDIRECT;
+  int second = bn % NINDIRECT;
+  if((addr = ip->addrs[NDIRECT + 1]) == 0){
+    addr = balloc(ip->dev);
+      if(addr == 0){
+        return 0;}
+      ip->addrs[NDIRECT + 1] = addr;
+  }
+    bp = bread(ip->dev, addr);
+    a = (uint*)bp->data;
+    if((addr = a[first]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0) {
+        brelse(bp);
+        return 0 ;
+      }
+      if(addr){
+        a[first] = addr;
+        log_write(bp);
+      }
+    }
+    l2 = bread(ip->dev, a[first]);
+    b = (uint*)l2->data;
+    if((addr = b[second]) == 0){
+      addr = balloc(ip->dev);
+      if(addr == 0){
+        brelse(l2);
+        brelse(bp);
+        return 0 ;
+      }
+      if(addr){
+         b[second]= addr;
+        log_write(l2);
+      }
+    }
+    brelse(l2);
+    brelse(bp);
+    return addr;
 }
 
 // Truncate inode (discard contents).
@@ -469,6 +526,26 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  if(ip->addrs[NDIRECT+1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT+1]);
+    a = (uint*)bp->data;
+    for(i = 0; i < NINDIRECT; i++){
+      if(a[i] == 0)
+        continue;
+      struct buf *bp2 = bread(ip->dev, a[i]);
+      uint *a2 = (uint*)bp2->data;
+      for(j = 0; j < NINDIRECT; j++){
+        if(a2[j])
+          bfree(ip->dev, a2[j]);
+      }
+      brelse(bp2);
+      bfree(ip->dev, a[i]);
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT+1]);
+    ip->addrs[NDIRECT+1] = 0;
   }
 
   ip->size = 0;
